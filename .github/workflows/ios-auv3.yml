@@ -1,0 +1,178 @@
+name: Build iPadOS AUv3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    permissions:
+      contents: write
+    timeout-minutes: 120
+    env:
+      REPO_NAME: ${{ github.event.repository.name }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 0
+
+      - name: Fetch submodules (forced HTTPS, with retries)
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/" --add
+          git submodule sync --recursive
+          for i in 1 2 3; do
+            git submodule update --init --recursive --depth 1 --jobs 4 && break
+            echo "Submodule fetch failed (attempt $i), retrying..."
+            sleep 10
+          done
+          git submodule status --recursive
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Make sure the AUv3 format is enabled (any project style)
+        run: |
+          # Rewrites hard-coded format lists in the project's own CMake files
+          # (set(FORMATS ...) or a FORMATS line inside juce_add_plugin) so only
+          # AUv3 + Standalone are built, even when the list comes from a variable.
+          FILES=$(find . -name CMakeLists.txt -not -path './JUCE/*' -not -path './build-ios/*' \
+                    -not -path '*/modules/*' -not -path '*/libs/*' -not -path '*/lib/*' -not -path '*/external/*')
+          for F in $FILES; do
+            perl -0pi -e 's/set\(\s*FORMATS\b[^)\$]*\)/set(FORMATS AUv3 Standalone)/g' "$F"
+            perl -pi -e 's/^(\s*)FORMATS\s+[^\n#)]*/$1FORMATS AUv3 Standalone /' "$F"
+          done
+          echo "Format lines now:"
+          grep -n -E 'FORMATS' $FILES || echo "(no FORMATS lines found)"
+
+      - name: Patch older JUCE for the macOS 15 SDK
+        run: |
+          # Older JUCE uses CGWindowListCreateImage, which macOS 15 removed.
+          # It is only used for window screenshots, so stub it out.
+          FILES=$(grep -rl --include='*.mm' --include='*.cpp' --include='*.h' 'CGWindowListCreateImage' . 2>/dev/null \
+                  | grep '/modules/juce_' | grep -v '^./build-ios/' || true)
+          if [ -z "$FILES" ]; then echo "JUCE is recent enough, nothing to patch"; exit 0; fi
+          for F in $FILES; do
+            echo "Patching $F"
+            perl -0pi -e 's/(namespace juce\s*\{)/$1\nstatic inline CGImageRef juceNoWindowImage (CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption) { return nullptr; }\n/' "$F"
+            perl -pi -e 's/\bCGWindowListCreateImage\s*\(/juceNoWindowImage (/g' "$F"
+            grep -n 'juceNoWindowImage' "$F"
+          done
+
+      - name: Configure for iOS
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZL_HWY_STATIC_TARGET=NEON \
+            -DKFR_ENABLE_MULTIARCH=OFF \
+            -DKFR_ARCHS=neon64 \
+            -DZL_JUCE_FORMATS="AUv3;Standalone" \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+            .
+
+      - name: Show plugin setup (diagnostics)
+        run: |
+          echo "== juce_add_plugin / FORMATS lines in CMake files"
+          grep -rn --include=CMakeLists.txt --include=*.cmake -E 'juce_add_plugin|FORMATS' . \
+            | grep -v '^./JUCE/' | grep -v '^./build-ios/' | head -40 || true
+          PROJ=$(ls -d build-ios/*.xcodeproj | head -n 1)
+          echo "== Xcode project: $PROJ"
+          xcodebuild -list -project "$PROJ" || true
+
+      - name: Build (plugin targets only)
+        run: |
+          PROJ=$(ls -d build-ios/*.xcodeproj | head -n 1)
+          TARGETS=$(xcodebuild -list -project "$PROJ" \
+            | sed -n '/Targets:/,/Build Configurations:/p' \
+            | grep -E '_(Standalone|AUv3)$' | sed 's/^ *//' | tr '\n' ' ')
+          echo "Plugin targets: ${TARGETS:-none found, building everything}"
+          if [ -n "$TARGETS" ]; then TARGET_ARGS="--target $TARGETS"; else TARGET_ARGS=""; fi
+          cmake --build build-ios --config Release $TARGET_ARGS -- \
+            -sdk iphoneos \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            -quiet
+          echo "== Build products:"
+          find build-ios -path '*_artefacts*' -maxdepth 6 | head -40
+
+      - name: Package unsigned IPA
+        run: |
+          echo "All .app bundles found:"
+          find build-ios -name "*.app" -type d -not -path "*/CMakeFiles/*" -not -path "*/PlugIns/*"
+          APP=""
+          while IFS= read -r CAND; do
+            if ls "$CAND"/PlugIns/*.appex >/dev/null 2>&1; then APP="$CAND"; break; fi
+          done < <(find build-ios -path "*_artefacts*" -name "*.app" -type d -not -path "*/CMakeFiles/*" -not -path "*/PlugIns/*")
+          if [ -z "$APP" ]; then echo "No app containing an AUv3 extension was found"; exit 1; fi
+          echo "Using app: $APP"
+          # Give each plugin its own bundle ID so they don't replace each other
+          SLUG=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          APP_ID="com.zlaudio.ipad.$SLUG"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP/Info.plist"
+          for EXT in "$APP"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
+          done
+          echo "Bundle IDs set to $APP_ID and $APP_ID.auv3"
+          # iOS kills an app that touches the mic or Bluetooth without these keys.
+          # Some plugins' standalone apps open the audio input at launch.
+          for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
+            if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP/Info.plist" >/dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices for processing." "$APP/Info.plist"
+              echo "Added missing $KEY"
+            else
+              echo "$KEY already present"
+            fi
+          done
+          echo "AUv3 extension(s):"; ls "$APP/PlugIns"
+          for PL in "$APP/Info.plist" "$APP"/PlugIns/*.appex/Info.plist; do
+            echo "== $PL"
+            for KEY in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString CFBundleVersion CFBundleName; do
+              VAL=$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$PL" 2>/dev/null || true)
+              echo "$KEY = $VAL"
+              if [ -z "$VAL" ] || [[ "$VAL" == *'$('* ]]; then echo "ERROR: $KEY missing or unresolved"; exit 1; fi
+            done
+          done
+          EXE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
+          test -f "$APP/$EXE" || { echo "ERROR: app executable missing"; exit 1; }
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa Payload)
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}
+          path: ${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa
+
+      - name: Publish IPA as a release (direct .ipa download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ios-build-${{ github.run_number }}" \
+            "${{ github.event.repository.name }}-AUv3-run${{ github.run_number }}.ipa" \
+            --repo "${{ github.repository }}" \
+            --title "${{ github.event.repository.name }} AUv3 for iPad - run ${{ github.run_number }}" \
+            --notes "Unsigned iPadOS AUv3 build. Install with TrollStore, or sign with your certificate in FlareStore." \
+            --prerelease
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-ios/CMakeFiles/CMakeOutput.log
+            build-ios/CMakeFiles/CMakeError.log
+            build-ios/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
